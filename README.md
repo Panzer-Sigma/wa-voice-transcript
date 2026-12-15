@@ -1,4 +1,4 @@
-# wa-voice-transcriber
+# wa-voice-transcript
 
 [![check](https://github.com/Panzer-Sigma/wa-voice-transcript/actions/workflows/check.yml/badge.svg)](https://github.com/Panzer-Sigma/wa-voice-transcript/actions/workflows/check.yml) [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/Panzer-Sigma/wa-voice-transcript)](https://github.com/Panzer-Sigma/wa-voice-transcript/releases)
 
@@ -37,7 +37,7 @@ Two WhatsApp linked devices on your account each do one job:
                                  announces it on GET /api/events (SSE)
                                          │
                                          ▼
-                               wa-voice-transcriber (inside the Hermes gateway)
+                               wa-voice-transcript (inside the Hermes gateway)
                                  Parakeet → text
                                          │
                                          ▼
