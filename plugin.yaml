@@ -1,0 +1,20 @@
+name: wa-voice-transcriber
+version: "1.1.0"
+description: >
+  Zapia-style auto-transcription of WhatsApp DM voice notes, quote-replied in
+  the same chat. Local STT (Parakeet GGUF, faster-whisper fallback); never
+  invokes the LLM. Also keeps the WhatsApp bridge's media-download crash fix
+  in place across Hermes updates.
+author: gui-r
+license: Apache-2.0
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.23.0"
+tags:
+  - whatsapp
+  - stt
+  - transcription
+  - gateway
+provides_tools: []
+provides_hooks:
+  - pre_gateway_dispatch

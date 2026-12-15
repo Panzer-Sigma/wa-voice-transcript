@@ -1,0 +1,122 @@
+# wa-voice-transcriber — setup guide for an LLM agent
+
+> Goal: on a fresh machine, WhatsApp voice notes (sent or received, DMs only) get a quoted
+> "🎙️ Transcrição:" reply, transcribed locally with Parakeet. Receiving is done by the WhatsRust daemon,
+> sending by the Hermes WhatsApp (Baileys) bridge. Hermes' AI agent must never reply to WhatsApp contacts.
+
+Everything needed is in this repository. There is nothing to fetch by hand except what install.sh downloads.
+Human-only steps: two QR scans on the phone and one gateway restart from a normal terminal (marked HUMAN).
+
+## Rules for the agent doing the setup
+- Never send test messages to real contacts. Test only with the owner's own chat (voice note to self).
+- Never print or commit secrets: HERMES_HOME/.env, whatsapp/session/*, whatsrust/whatsapp.db, *.log.
+- Do not run `hermes gateway restart` from inside a Hermes chat. It kills that chat. Ask the HUMAN.
+- `WHATSAPP_ALLOWED_USERS` must be the owner's number only, and `WHATSAPP_DM_POLICY=allowlist`. Never set
+  `WHATSAPP_ALLOW_ALL_USERS=true`, `gateway.allow_all_users=true` or `dm_policy: open`: if the plugin fails
+  to load, those let the agent answer contacts.
+- "Done" means one live voice note produced a `via=whatsrust>baileys ... sent=True` line AND the phone shows
+  the transcript text (not "Waiting for this message").
+
+## 0. Inputs to ask the human for
+- OWNER: their WhatsApp number, digits only, with country code (e.g. 5511999999999).
+
+## 1. Requirements (verify each; install if missing)
+| Check | Command | Fix |
+|---|---|---|
+| Hermes from source | `hermes --version` and `ls "$HERMES_HOME/hermes-agent"` | https://hermes-agent.nousresearch.com/docs/getting-started/installation |
+| Bash | Windows: Git Bash | https://git-scm.com |
+| git, curl | `git --version; curl --version` | OS package manager |
+| Rust (rustup), only for a source build | `cargo --version` | https://rustup.rs. Not needed on Windows/Linux x86_64: install.sh downloads a prebuilt WhatsRust. Needed elsewhere or with --build |
+| Node | `ls "$HERMES_HOME"/tools/node-*` | `hermes pm install node` |
+| Disk | ~1 GB free (~3 GB with a source build) | |
+
+HERMES_HOME = %LOCALAPPDATA%\hermes (Windows) or ~/.hermes. On Windows, pass native tools C:/-style paths.
+
+## 2. Install (one command, idempotent, ~10 min first time)
+```bash
+git clone https://github.com/Panzer-Sigma/wa-voice-transcript && cd wa-voice-transcript
+bash install.sh --owner <OWNER>
+```
+It must end with every check group passing. The last lines of check output:
+`4 passed, 0 failed` (WhatsRust source) and `18 passed, 0 failed` (gate). If a step fails, read the step
+header (`== n/7 ...`) and fix that step only; re-running is safe.
+
+What it does, in order:
+1. whatsrust/setup.sh: on Windows/Linux x86_64, downloads whatsrust-<os>-x86_64 and SHA256SUMS from the
+   latest release, verifies the checksum, and puts it at ~/whatsrust/target/release/whatsrust(.exe). Otherwise, or
+   with --build: clones https://github.com/199-biotechnologies/whatsrust @3dc30159 into ~/whatsrust and
+   https://github.com/199-biotechnologies/whatsapp-rust @9fb13a7b into ~/whatsapp-rust (they MUST be siblings),
+   applies whatsrust/patches/*.patch, copies cargo-config.toml to ~/whatsrust/.cargo/config.toml, runs
+   `cargo build --release --bin whatsrust`, verifies the voice-note patch is in the binary, installs the
+   Windows logon task "WhatsRust Daemon" (hidden supervisor loop, restarts 15 s after exit), starts it.
+2. Copies the plugin to HERMES_HOME/plugins/wa-voice-transcriber.
+3. npm ci for the Parakeet worker.
+4. Downloads parakeet-ultra-Q8_0.gguf (~740 MB) to HERMES_HOME/models/parakeet/.
+5. hermes config: plugin enabled, engine=parakeet, language=pt,en, source=whatsrust; MCP server
+   `whatsrust` = <exe> mcp; .env WhatsApp keys locked to OWNER.
+6. Applies the Baileys bridge crash fix.
+7. Runs check.sh.
+
+Override locations with env vars: HERMES_HOME, WHATSRUST_HOME (default ~/whatsrust).
+
+## 3. Link the two devices (HUMAN, once)
+Phone: WhatsApp > Linked devices > Link a device, once per QR.
+```bash
+"$HOME/whatsrust/target/release/whatsrust.exe" qr --png "$HOME/whatsrust/qr.png"   # show qr.png to the human (inline image)
+hermes whatsapp                                                                     # HUMAN runs it in a terminal; answer N to "Update allowed users?"; scan
+```
+Verify:
+```bash
+curl -s http://127.0.0.1:7270/api/status          # expect "connected":true
+```
+
+## 4. Restart the gateway (HUMAN, from a normal terminal)
+```bash
+hermes gateway restart
+```
+Verify (agent):
+```bash
+grep -a "wa-voice-transcriber registered" "$HERMES_HOME/logs/agent.log" | tail -1     # contains source=whatsrust
+grep -a "whatsrust event stream connected" "$HERMES_HOME/logs/agent.log" | tail -1    # present after the restart time
+```
+"whatsrust source already running in another process; not starting" lines are normal for non-gateway Hermes
+processes. The gateway itself must log "event stream connected".
+
+## 5. Live test (HUMAN sends, agent verifies)
+HUMAN: send a voice note to their own chat ("Message yourself").
+```bash
+grep -a "via=whatsrust" "$HERMES_HOME/logs/agent.log" | tail -1
+# expect: ... chat=<OWNER>@s.whatsapp.net msg=AC... chars=N own=True sent=True via=whatsrust>baileys
+```
+The first clip after a restart takes ~10 s (model load), then about 1 s each. Ask the human to confirm that the
+phone shows the transcript text under the voice note.
+
+## 6. Failure map
+| Evidence | Meaning | Action |
+|---|---|---|
+| no `event stream connected` | plugin not on whatsrust source or gateway not restarted | check `source=whatsrust` in registered line; HUMAN restarts gateway |
+| `event stream dropped` repeating | daemon down | `schtasks /Run /TN "WhatsRust Daemon"`; check ~/whatsrust/daemon.err.log |
+| `/api/status` "connected":false | WhatsRust not linked | step 3 QR again |
+| voice note in WhatsRust DB but no log line | clip too old (>600 s), group, or not a voice note (ptt) | expected; test with a fresh voice note to self |
+| `transcription failed ... 503` / `Not connected` | Baileys bridge not connected | HUMAN: `hermes whatsapp` re-link, then gateway restart |
+| `via=whatsrust` without `>baileys` | old plugin code running | re-run install.sh, HUMAN restarts gateway |
+| bridge.log loops `reason: 405` | WhatsApp retired the bridge client version | `hermes update` (upstream fix uses the live WA Web version) |
+| `parakeet failed, using whisper` | model/ffmpeg missing | re-run install.sh; check HERMES_HOME/tools/ffmpeg-* |
+
+Check a clip reached WhatsRust (read-only):
+```bash
+python -c "import sqlite3;c=sqlite3.connect('file:'+__import__('os').path.expanduser('~/whatsrust/whatsapp.db')+'?mode=ro',uri=True);print(c.execute(\"select message_id,chat_jid,datetime(timestamp,'unixepoch','localtime') from inbound_messages where content_kind='audio' order by timestamp desc limit 3\").fetchall())"
+```
+
+## 7. Architecture facts (for debugging)
+- WhatsRust: Rust daemon, own linked device, SQLite ~/whatsrust/whatsapp.db, HTTP API 127.0.0.1:7270.
+  Local patch saves each DM voice note to ~/whatsrust/voice_notes/<msgid>.ogg (pruned after 1 h) and adds
+  `content.path` to the `inbound` SSE event on GET /api/events. Also serves Hermes' `whatsrust_*` MCP tools.
+- Plugin consumer (whatsrust_source.py): SSE → filter (DM, is_voice, path, age, own/contacts settings,
+  dedupe) → Transcriber → POST http://127.0.0.1:3000/send {chatId, replyTo, message} with the bridge's
+  bearer token from HERMES_HOME/whatsapp/session/.bridge-token. A loopback lock on port 47271 keeps one
+  consumer per machine.
+- Do NOT send through WhatsRust (/api/reply): the owner's phone shows those as "Waiting for this message".
+- The Baileys bridge still delivers every WhatsApp DM to the plugin's pre_gateway_dispatch gate, which
+  drops them all (fail-closed). That gate plus the owner allowlist keeps the agent out of WhatsApp.
+- Run all checks: `bash "$HERMES_HOME/plugins/wa-voice-transcriber/check.sh"`.

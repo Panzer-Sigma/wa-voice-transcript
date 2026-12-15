@@ -1,0 +1,45 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  bridge-fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the Baileys version the Hermes WhatsApp bridge pins
+        run: |
+          mkdir -p "$RUNNER_TEMP/bridge"
+          cd "$RUNNER_TEMP/bridge"
+          echo '{"name":"bridge","private":true,"type":"module","scripts":{"start":"node bridge.js"}}' > package.json
+          npm install --no-audit --no-fund @whiskeysockets/baileys@7.0.0-rc13
+      - name: The crash test fails on stock Baileys
+        env:
+          WAVT_BRIDGE_DIR: ${{ runner.temp }}/bridge
+        run: |
+          if node --test --test-name-pattern="truncated media download" bridge/baileys_download_error.test.mjs; then
+            echo "the regression test passed without the fix, so it no longer detects the crash"; exit 1
+          fi
+      - name: Apply the fix
+        run: node bridge/local_patches.mjs "$RUNNER_TEMP/bridge"
+      - name: Bridge patch guard passes
+        env:
+          WAVT_BRIDGE_DIR: ${{ runner.temp }}/bridge
+        run: node --test bridge/baileys_download_error.test.mjs
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tests/test_language.py
+      - run: python tests/test_vocabulary.py
+      - run: python tests/test_model_path.py
+      - run: python -m py_compile *.py

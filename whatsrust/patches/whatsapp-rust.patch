@@ -1,0 +1,194 @@
+diff --git a/src/client.rs b/src/client.rs
+index 3ce2dfc..ea2beaf 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -115,6 +115,10 @@ use wacore::runtime::Runtime;
+ type ChatStateHandler = Arc<dyn Fn(ChatStateEvent) + Send + Sync>;
+ 
+ const APP_STATE_RETRY_MAX_ATTEMPTS: u32 = 6;
++/// How long a key ID stays throttled after we ask the primary device for it.
++const KEY_REQUEST_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
++/// How long to wait for the primary device's app-state key share before decoding.
++const KEY_SHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+ 
+ /// WA Web: MQTT `MqttProtocolClient.connect()` uses `CONNECT_TIMEOUT = 20s`,
+ /// DGW `connectTimeoutMs` defaults to `20000ms`.
+@@ -1534,9 +1538,11 @@ impl Client {
+ 
+     /// Determine if a Node should be acknowledged with <ack/>.
+     fn should_ack(&self, node: &Node) -> bool {
++        // "status" = status@broadcast stories. Unacked stanzas block the server's
++        // in-order offline queue, stalling all later message delivery.
+         matches!(
+             node.tag.as_ref(),
+-            "message" | "receipt" | "notification" | "call"
++            "message" | "receipt" | "notification" | "call" | "status"
+         ) && node.attrs.contains_key("id")
+             && node.attrs.contains_key("from")
+     }
+@@ -2107,6 +2113,52 @@ impl Client {
+         false
+     }
+ 
++    /// Public entry point to (re)sync one app-state collection by name
++    /// (e.g. "critical_unblock_low"). If the stored version was reset to 0,
++    /// the server returns a full snapshot (all contacts, etc.).
++    pub async fn resync_app_state(&self, name: &str) -> anyhow::Result<()> {
++        let patch = match name {
++            "critical_block" => WAPatchName::CriticalBlock,
++            "critical_unblock_low" => WAPatchName::CriticalUnblockLow,
++            "regular_low" => WAPatchName::RegularLow,
++            "regular_high" => WAPatchName::RegularHigh,
++            "regular" => WAPatchName::Regular,
++            other => anyhow::bail!("unknown app state collection: {other}"),
++        };
++        self.fetch_app_state_with_retry(patch).await
++    }
++
++    /// Ask the primary device for app-state keys we don't have, throttled per key ID.
++    /// Single source of truth for the request window — callers must not re-implement it.
++    async fn request_missing_app_state_keys(&self, missing: Vec<Vec<u8>>) -> bool {
++        if missing.is_empty() {
++            return false;
++        }
++        let mut to_request: Vec<Vec<u8>> = Vec::with_capacity(missing.len());
++        {
++            let mut guard = self.app_state_key_requests.lock().await;
++            let now = wacore::time::Instant::now();
++            for key_id in missing {
++                let hex_id = hex::encode(&key_id);
++                let should = guard
++                    .get(&hex_id)
++                    .map(|t| t.elapsed() > KEY_REQUEST_WINDOW)
++                    .unwrap_or(true);
++                if should {
++                    guard.insert(hex_id, now);
++                    to_request.push(key_id);
++                }
++            }
++            // Evict stale entries to prevent unbounded growth over long sessions
++            guard.retain(|_, t| t.elapsed() < KEY_REQUEST_WINDOW);
++        }
++        if to_request.is_empty() {
++            return false;
++        }
++        self.request_app_state_keys(&to_request).await;
++        true
++    }
++
+     #[allow(dead_code)] // Used by per-collection callers (e.g., critical sync gating)
+     pub(crate) async fn fetch_app_state_with_retry(&self, name: WAPatchName) -> anyhow::Result<()> {
+         // In-flight dedup: skip if this collection is already being synced.
+@@ -2337,6 +2389,70 @@ impl Client {
+ 
+             // Parse and process all collections from the response
+             let proc = self.get_app_state_processor().await;
++
++            // Request missing app-state keys from the primary device BEFORE decoding.
++            // `decode_multi_patch_list` aborts this whole function via `?` on a missing
++            // key, so the per-collection request block further down is unreachable and
++            // the phone would never be asked — critical sync then fails identically on
++            // every reconnect, forever. The error cannot drive this: the inner variant is
++            // `wacore::appstate::AppStateError::KeyNotFound`, which carries no key ID.
++            //
++            // Both steps here are load-bearing (each verified by a failing run without it):
++            //   * hydrate external blobs — the snapshot normally arrives as an
++            //     ExternalBlobReference, so `pl.snapshot` is None and yields zero key IDs;
++            //   * await `initial_keys_synced_notifier` — the share is an async peer
++            //     message, so decoding immediately after the request still fails.
++            if let Ok(pre_lists) = wacore::appstate::patch_decode::parse_patch_lists(&resp) {
++                let mut missing: Vec<Vec<u8>> = Vec::new();
++                for mut pl in pre_lists {
++                    if pl.error.is_some() {
++                        continue;
++                    }
++                    if pl.snapshot.is_none()
++                        && let Some(ext) = pl.snapshot_ref.clone()
++                        && let Ok(data) = download(&ext)
++                        && let Ok(snapshot) =
++                            <wa::SyncdSnapshot as prost::Message>::decode(data.as_slice())
++                    {
++                        pl.snapshot = Some(snapshot);
++                    }
++                    for patch in &mut pl.patches {
++                        if let Some(ext) = patch.external_mutations.clone()
++                            && let Ok(data) = download(&ext)
++                            && let Ok(ext_mutations) =
++                                <wa::SyncdMutations as prost::Message>::decode(data.as_slice())
++                        {
++                            patch.mutations = ext_mutations.mutations;
++                        }
++                    }
++                    match proc.get_missing_key_ids(&pl).await {
++                        Ok(ids) => {
++                            for id in ids {
++                                if !missing.contains(&id) {
++                                    missing.push(id);
++                                }
++                            }
++                        }
++                        Err(e) => {
++                            warn!(target: "Client/AppState", "Failed to collect missing key IDs for {:?}: {e}", pl.name)
++                        }
++                    }
++                }
++                if self.request_missing_app_state_keys(missing).await {
++                    warn!(
++                        target: "Client/AppState",
++                        "Requested missing app state key(s) from primary device; awaiting share"
++                    );
++                    let _ = rt_timeout(
++                        &*self.runtime,
++                        KEY_SHARE_WAIT,
++                        self.initial_keys_synced_notifier.listen(),
++                    )
++                    .await;
++                    proc.clear_key_cache().await;
++                }
++            }
++
+             let results = proc.decode_multi_patch_list(&resp, &download, true).await?;
+ 
+             let mut needs_refetch = Vec::new();
+@@ -2381,26 +2497,7 @@ impl Client {
+                     }
+                 };
+                 if !missing.is_empty() {
+-                    let mut to_request: Vec<Vec<u8>> = Vec::with_capacity(missing.len());
+-                    let mut guard = self.app_state_key_requests.lock().await;
+-                    let now = wacore::time::Instant::now();
+-                    for key_id in missing {
+-                        let hex_id = hex::encode(&key_id);
+-                        let should = guard
+-                            .get(&hex_id)
+-                            .map(|t| t.elapsed() > std::time::Duration::from_secs(24 * 3600))
+-                            .unwrap_or(true);
+-                        if should {
+-                            guard.insert(hex_id, now);
+-                            to_request.push(key_id);
+-                        }
+-                    }
+-                    // Evict stale entries to prevent unbounded growth over long sessions
+-                    guard.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(24 * 3600));
+-                    drop(guard);
+-                    if !to_request.is_empty() {
+-                        self.request_app_state_keys(&to_request).await;
+-                    }
++                    self.request_missing_app_state_keys(missing).await;
+                 }
+ 
+                 // full_sync is true only when this collection had a snapshot
+@@ -2634,7 +2731,12 @@ impl Client {
+         }
+         let device_snapshot = self.persistence_manager.get_device_snapshot().await;
+         let own_jid = match device_snapshot.pn.clone() {
+-            Some(j) => j,
++            // Strip our own device suffix: device.pn is this linked device's JID
++            // (e.g. 5511900000000:57@s.whatsapp.net). Sending the key request there
++            // addresses OURSELVES, the phone never sees it, and the key never
++            // arrives — critical app state sync then fails forever. The primary
++            // device (the phone) is the non-AD JID.
++            Some(j) => j.to_non_ad(),
+             None => return,
+         };
+         let key_ids: Vec<wa::message::AppStateSyncKeyId> = raw_key_ids
