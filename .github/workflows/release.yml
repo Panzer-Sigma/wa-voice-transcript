@@ -1,0 +1,60 @@
+name: release
+# Builds WhatsRust from the pins and patches in whatsrust/setup.sh and attaches the binaries to the release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach the binaries to
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            asset: whatsrust-windows-x86_64.exe
+            exe: whatsrust.exe
+          - os: ubuntu-latest
+            asset: whatsrust-linux-x86_64
+            exe: whatsrust
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4  # a manual run builds from the branch it runs on; pins live in setup.sh
+      - name: Build from the pinned sources
+        shell: bash
+        env:
+          WHATSRUST_HOME: ${{ runner.temp }}/whatsrust
+        run: bash whatsrust/setup.sh --build --no-autostart
+      - name: Collect binary and licenses
+        shell: bash
+        run: |
+          mkdir dist
+          cp "$RUNNER_TEMP/whatsrust/target/release/${{ matrix.exe }}" "dist/${{ matrix.asset }}"
+          cp "$RUNNER_TEMP/whatsrust/LICENSE" dist/LICENSE-whatsrust
+          cp "$RUNNER_TEMP/whatsapp-rust/LICENSE" dist/LICENSE-whatsapp-rust
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd dist
+          sha256sum whatsrust-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes "See CHANGELOG.md."
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber whatsrust-* SHA256SUMS LICENSE-*

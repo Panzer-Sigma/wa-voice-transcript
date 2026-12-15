@@ -1,0 +1,285 @@
+diff --git a/src/bridge.rs b/src/bridge.rs
+index afac30c..189bd4c 100644
+--- a/src/bridge.rs
++++ b/src/bridge.rs
+@@ -313,6 +313,9 @@ pub enum InboundContent {
+         mime: String,
+         seconds: Option<u32>,
+         is_voice: bool,
++        /// Local file holding the clip (DM voice notes only; see `save_dm_voice_note`).
++        #[serde(skip_serializing_if = "Option::is_none")]
++        path: Option<String>,
+     },
+     /// Video with downloaded bytes.
+     Video {
+@@ -633,6 +636,36 @@ impl WhatsAppInbound {
+     }
+ }
+ 
++/// Writes a DM voice note to `WHATSRUST_VOICE_DIR` (default `voice_notes/`) so local consumers
++/// (the voice-note transcriber) can read it from the `/api/events` stream. Clips older than an
++/// hour are pruned here, so the folder stays bounded even when no consumer is running.
++fn save_dm_voice_note(message_id: &str, data: &[u8]) -> Option<String> {
++    let dir = PathBuf::from(std::env::var("WHATSRUST_VOICE_DIR").unwrap_or_else(|_| "voice_notes".into()));
++    if let Err(e) = std::fs::create_dir_all(&dir) {
++        warn!(error = %e, "voice note dir unavailable");
++        return None;
++    }
++    if let Ok(entries) = std::fs::read_dir(&dir) {
++        for entry in entries.flatten() {
++            let stale = entry.metadata().ok().and_then(|m| m.modified().ok())
++                .and_then(|t| t.elapsed().ok())
++                .is_some_and(|age| age > Duration::from_secs(3600));
++            if stale {
++                let _ = std::fs::remove_file(entry.path());
++            }
++        }
++    }
++    let safe: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
++    let file = dir.join(format!("{safe}.ogg"));
++    match std::fs::write(&file, data) {
++        Ok(()) => std::fs::canonicalize(&file).ok().map(|p| p.to_string_lossy().into_owned()),
++        Err(e) => {
++            warn!(error = %e, "failed to save voice note");
++            None
++        }
++    }
++}
++
+ /// Reference to a specific message — used for reactions, replies, edits.
+ #[derive(Debug, Clone, serde::Serialize)]
+ #[allow(dead_code)] // Public API for downstream crates (habb)
+@@ -2389,6 +2422,33 @@ async fn handle_event(
+             metrics.record_connect();
+             let _ = state_tx.send(BridgeState::Connected);
+ 
++            // One-time contact-name backfill: if no address-book names are stored yet,
++            // reset the contacts collection and pull a full snapshot from the server.
++            {
++                let c = client.clone();
++                let store_clone = store.clone();
++                tokio::spawn(async move {
++                    match store_clone.contact_count().await {
++                        Ok(0) => {
++                            info!("no contact names stored; requesting full critical_unblock_low snapshot");
++                            if let Err(e) = store_clone.reset_app_state_collection("critical_unblock_low").await {
++                                warn!(error = %e, "failed to reset contacts collection");
++                                return;
++                            }
++                            match c.resync_app_state("critical_unblock_low").await {
++                                Ok(()) => {
++                                    let n = store_clone.contact_count().await.unwrap_or(-1);
++                                    info!(contacts = n, "contact snapshot synced");
++                                }
++                                Err(e) => warn!(error = %e, "contact snapshot sync failed"),
++                            }
++                        }
++                        Ok(n) => debug!(contacts = n, "contact names already stored"),
++                        Err(e) => warn!(error = %e, "failed to count contacts"),
++                    }
++                });
++            }
++
+             // Replay presence subscriptions from previous sessions
+             let subs: Vec<String> = subscribed_presence.iter().map(|r| r.clone()).collect();
+             if !subs.is_empty() {
+@@ -2468,7 +2528,12 @@ async fn handle_event(
+             let result = extract_content(&msg, &client, dl_semaphore, store, Some(&sender_raw)).await;
+ 
+             match result {
+-                ExtractResult::Content(content) => {
++                ExtractResult::Content(mut content) => {
++                    if !info.source.is_group {
++                        if let InboundContent::Audio { data, is_voice: true, path, .. } = &mut content {
++                            *path = save_dm_voice_note(&info.id, data);
++                        }
++                    }
+                     // Store poll enc_key so we can decrypt future votes
+                     if matches!(content, InboundContent::PollCreated { .. }) {
+                         let v4_inner = msg.poll_creation_message_v4.as_deref()
+@@ -2523,6 +2588,12 @@ async fn handle_event(
+                     ).await {
+                         debug!(error = %e, "failed to insert inbound history (may be duplicate)");
+                     }
++                    // Remember the sender's self-set display name (push name).
++                    if !inbound.is_from_me && !inbound.push_name.is_empty() {
++                        if let Err(e) = store.upsert_push_name(&inbound.sender, &inbound.push_name).await {
++                            debug!(error = %e, "failed to store push name");
++                        }
++                    }
+ 
+                     let inbound_arc = Arc::new(inbound.clone());
+                     match inbound_tx.send(inbound).await {
+@@ -2748,6 +2819,22 @@ async fn handle_event(
+                 count = summary.count,
+                 "offline sync completed — real-time messages active"
+             );
++            // Sending must not depend on app-state sync. Event::Connected only
++            // fires after critical app-state collections sync, which fails
++            // permanently when the server's snapshot needs an app-state key the
++            // phone never shares ("didn't find app state key"). The socket is
++            // authenticated and carrying real-time traffic by this point, so
++            // install the client handle here too — otherwise the outbound worker
++            // never claims jobs and the queue grows forever.
++            if get_client_handle(client_handle).is_none() {
++                info!("installing client handle after offline sync (app-state sync not required to send)");
++                set_client_handle(client_handle, Some(client.clone()));
++                let _ = rr_tx
++                    .send(ReadReceiptCmd::SetClient(Some(client.clone())))
++                    .await;
++                metrics.record_connect();
++                let _ = state_tx.send(BridgeState::Connected);
++            }
+         }
+         Event::Disconnected(_) => {
+             warn!("WhatsApp disconnected (transport drop)");
+@@ -2860,6 +2947,18 @@ async fn handle_event(
+         }
+         Event::ContactUpdate(update) => {
+             debug!(jid = %update.jid, "contact action synced");
++            let a = &update.action;
++            let store_clone = store.clone();
++            let jid = update.jid.to_string();
++            let (full, first, lid, pn, user) = (
++                a.full_name.clone(), a.first_name.clone(), a.lid_jid.clone(),
++                a.pn_jid.clone(), a.username.clone(),
++            );
++            tokio::spawn(async move {
++                if let Err(e) = store_clone.upsert_contact(&jid, full, first, lid, pn, user).await {
++                    warn!(error = %e, "failed to store contact name");
++                }
++            });
+         }
+         Event::PushNameUpdate(update) => {
+             debug!(jid = %update.jid, "contact push name changed");
+@@ -3088,7 +3187,7 @@ async fn extract_content_inner(
+         match client.download(aud.as_ref() as &dyn Downloadable).await {
+             Ok(data) => {
+                 if data.len() as u64 > MAX_MEDIA_BYTES { warn!(size = data.len(), "downloaded audio exceeds size limit"); return ExtractResult::Unhandled; }
+-                return ExtractResult::Content(InboundContent::Audio { data: data.into(), mime, seconds, is_voice });
++                return ExtractResult::Content(InboundContent::Audio { data: data.into(), mime, seconds, is_voice, path: None });
+             }
+             Err(e) => {
+                 warn!(error = %e, "failed to download audio");
+diff --git a/src/main.rs b/src/main.rs
+index 1b09524..4a06e3a 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -113,6 +113,10 @@ async fn main() -> Result<()> {
+         health_port: api_port,
+         backup_dir,
+         send_burst,
++        // Never mark inbound messages read unless explicitly enabled.
++        auto_mark_read: std::env::var("WHATSRUST_AUTO_MARK_READ")
++            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
++            .unwrap_or(false),
+         ..Default::default()
+     };
+ 
+@@ -157,7 +161,8 @@ async fn main() -> Result<()> {
+                     if qt.is_empty() {
+                         format!(" (reply to {})", r.stanza_id)
+                     } else {
+-                        let preview = if qt.len() > 40 { &qt[..40] } else { qt };
++                        // Truncate on a char boundary: byte slicing panics on multi-byte UTF-8 (e.g. 'ç').
++                        let preview = qt.char_indices().nth(40).map_or(qt, |(i, _)| &qt[..i]);
+                         format!(" (reply to {}: \"{}\")", r.stanza_id, preview)
+                     }
+                 })
+diff --git a/src/storage.rs b/src/storage.rs
+index c5e349d..02189c8 100644
+--- a/src/storage.rs
++++ b/src/storage.rs
+@@ -203,6 +203,24 @@ CREATE TABLE IF NOT EXISTS inbound_messages (
+     created_at INTEGER NOT NULL
+ );
+ 
++-- Address-book contact names (from app-state contact actions)
++CREATE TABLE IF NOT EXISTS contacts (
++    jid TEXT PRIMARY KEY,
++    full_name TEXT,
++    first_name TEXT,
++    lid_jid TEXT,
++    pn_jid TEXT,
++    username TEXT,
++    updated_at INTEGER NOT NULL
++);
++
++-- Self-set WhatsApp display names seen on inbound messages
++CREATE TABLE IF NOT EXISTS push_names (
++    user TEXT PRIMARY KEY,
++    name TEXT NOT NULL,
++    updated_at INTEGER NOT NULL
++);
++
+ -- Indexes for non-PK lookups
+ CREATE INDEX IF NOT EXISTS idx_lid_pn_phone ON lid_pn_mapping(phone_number);
+ CREATE INDEX IF NOT EXISTS idx_tc_tokens_ts ON tc_tokens(token_timestamp);
+@@ -627,6 +645,67 @@ impl Store {
+         .await
+     }
+ 
++    /// Upsert an address-book contact name synced from app state.
++    pub async fn upsert_contact(
++        &self,
++        jid: &str,
++        full_name: Option<String>,
++        first_name: Option<String>,
++        lid_jid: Option<String>,
++        pn_jid: Option<String>,
++        username: Option<String>,
++    ) -> Result<()> {
++        let j = jid.to_owned();
++        let ts = now_secs();
++        self.run(move |c| {
++            c.execute(
++                "INSERT INTO contacts (jid, full_name, first_name, lid_jid, pn_jid, username, updated_at)
++                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
++                 ON CONFLICT(jid) DO UPDATE SET full_name=excluded.full_name, first_name=excluded.first_name,
++                   lid_jid=COALESCE(excluded.lid_jid, contacts.lid_jid), pn_jid=COALESCE(excluded.pn_jid, contacts.pn_jid),
++                   username=COALESCE(excluded.username, contacts.username), updated_at=excluded.updated_at",
++                params![j, full_name, first_name, lid_jid, pn_jid, username, ts],
++            )
++            .map_err(db_err)?;
++            Ok(())
++        })
++        .await
++    }
++
++    /// Store the latest push name for a sender (user part, no device suffix).
++    pub async fn upsert_push_name(&self, sender: &str, name: &str) -> Result<()> {
++        let user = sender.split('@').next().unwrap_or(sender).split(':').next().unwrap_or(sender).to_owned();
++        let n = name.to_owned();
++        let ts = now_secs();
++        self.run(move |c| {
++            c.execute(
++                "INSERT INTO push_names (user, name, updated_at) VALUES (?1, ?2, ?3)
++                 ON CONFLICT(user) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at",
++                params![user, n, ts],
++            )
++            .map_err(db_err)?;
++            Ok(())
++        })
++        .await
++    }
++
++    /// Number of stored address-book contacts.
++    pub async fn contact_count(&self) -> Result<i64> {
++        self.run(|c| c.query_row("SELECT COUNT(*) FROM contacts", [], |r| r.get(0)).map_err(db_err))
++            .await
++    }
++
++    /// Reset an app-state collection to version 0 so the next sync fetches a full snapshot.
++    pub async fn reset_app_state_collection(&self, name: &str) -> Result<()> {
++        let n = name.to_owned();
++        self.run(move |c| {
++            c.execute("DELETE FROM app_state_versions WHERE name = ?1", params![n]).map_err(db_err)?;
++            c.execute("DELETE FROM app_state_mutation_macs WHERE name = ?1", params![n]).map_err(db_err)?;
++            Ok(())
++        })
++        .await
++    }
++
+     /// Delete a single inbound message by its message ID.
+     pub async fn delete_inbound_message(&self, message_id: &str) -> Result<u32> {
+         let mid = message_id.to_owned();

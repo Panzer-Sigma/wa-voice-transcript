@@ -1,0 +1,15 @@
+# Local override of the rev-pinned whatsapp-rust git deps (see Cargo.toml).
+# ../whatsapp-rust = fork @ 9fb13a7 on branch whatsrust-local, plus a fix that acks
+# <status> (status@broadcast) stanzas so the offline queue doesn't stall.
+# Delete this file to go back to the pinned upstream rev.
+[patch."https://github.com/199-biotechnologies/whatsapp-rust"]
+whatsapp-rust = { path = "../whatsapp-rust" }
+whatsapp-rust-ureq-http-client = { path = "../whatsapp-rust/http_clients/ureq-client" }
+whatsapp-rust-tokio-transport = { path = "../whatsapp-rust/transports/tokio-transport" }
+wacore = { path = "../whatsapp-rust/wacore" }
+wacore-appstate = { path = "../whatsapp-rust/wacore/appstate" }
+wacore-binary = { path = "../whatsapp-rust/wacore/binary" }
+wacore-derive = { path = "../whatsapp-rust/wacore/derive" }
+wacore-libsignal = { path = "../whatsapp-rust/wacore/libsignal" }
+wacore-noise = { path = "../whatsapp-rust/wacore/noise" }
+waproto = { path = "../whatsapp-rust/waproto" }
